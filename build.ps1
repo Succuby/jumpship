@@ -9,7 +9,7 @@ $ico = Join-Path $root 'assets\jumpship.ico'
 $art = "/resource:$ico,jumpship.ico", "/resource:$(Join-Path $root 'assets\jumpship.png'),jumpship.png"
 $exe = Join-Path $out 'JumpShip.exe'
 & $csc /nologo /target:winexe /optimize+ "/win32icon:$ico" "/win32manifest:$(Join-Path $root 'app.manifest')" "/out:$exe" `
-  /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll $art `
+  /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll /r:System.Security.dll $art `
   (Join-Path $root 'src\Core.cs') (Join-Path $root 'src\MainForm.cs')
 if ($LASTEXITCODE) { throw 'app build failed' }
 $setup = Join-Path $out 'JumpShip-Setup.exe'

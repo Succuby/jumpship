@@ -456,8 +456,9 @@ namespace JumpShip
                 Row app;
                 if (r.It.ForApp != null && apps.TryGetValue(r.It.ForApp, out app) && app.V.Blocked && !r.V.Blocked) r.V = app.V;
             }
-            // Settings come along by default only with an app that is boarding now. Logins and caches are always the user's own pick.
+            // Settings come along by default with an app that is boarding now. Logins (the whole point) are all ticked; untick to leave one.
             foreach (var r in rows.Where(x => x.It.Kind == "settings")) { Row app; r.Checked = r.Tickable && r.It.ForApp != null && apps.TryGetValue(r.It.ForApp, out app) && app.Checked; }
+            foreach (var r in rows.Where(x => x.It.Kind == "login")) r.Checked = r.Tickable;
             return rows.Where(r => !(r.It.Kind == "manual" && r.Aboard)).ToList();
         }
 
@@ -466,7 +467,7 @@ namespace JumpShip
         {
             listBack = B(listPage, "\u2039 Back", true, () => { if (working) return; Theme.Awake(false); Go(pairPage); });
             listTitle = L(listPage, "", Theme.Semi(18f), Theme.Text); listInfo = L(listPage, "", Theme.F(9.5f), Theme.Muted);
-            foreach (var t in new[] { "app", "settings", "login", "cache", "manual" }) { string k = t; var b = B(listPage, "", true, () => Tab(k)); b.Font = Theme.Semi(9.5f); tabs[t] = b; }
+            foreach (var t in new[] { "app", "settings", "login", "manual" }) { string k = t; var b = B(listPage, "", true, () => Tab(k)); b.Font = Theme.Semi(9.5f); tabs[t] = b; }
             search = new TextBox { BackColor = Theme.Panel, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.F(11f) }; search.TextChanged += (s, e) => Filter(); listPage.Controls.Add(search);
             var find = L(listPage, "Search", Theme.F(10f), Theme.Muted, ContentAlignment.MiddleLeft);
             tickAll = B(listPage, "Tick all", true, () => TickAll(true)); tickNone = B(listPage, "Tick none", true, () => TickAll(false)); tickAll.Font = tickNone.Font = Theme.Semi(9.5f);
@@ -475,7 +476,7 @@ namespace JumpShip
             go = B(listPage, "", false, () => { if (working) { cancel = true; go.Enabled = false; go.Text = "Stopping after this one..."; } else Board(); });
             Lay(listPage, () =>
             {
-                int w = listPage.Width, h = listPage.Height, m = D(28), cw = w - m * 2, tw = (cw - D(32)) / 5;
+                int w = listPage.Width, h = listPage.Height, m = D(28), cw = w - m * 2, tw = (cw - D(24)) / 4;
                 listBack.SetBounds(m, D(18), D(92), D(34)); listTitle.SetBounds(m + D(106), D(14), cw - D(106), D(38)); listInfo.SetBounds(m, D(60), cw, D(40));
                 int i = 0; foreach (var b in tabs.Values) b.SetBounds(m + (tw + D(8)) * i++, D(104), tw, D(36));
                 find.SetBounds(m, D(152), D(56), D(28)); search.SetBounds(m + D(58), D(152), D(260), D(28));
@@ -496,14 +497,14 @@ namespace JumpShip
         void Filter()
         {
             string q = search.Text.Trim();
-            list.Empty = q.Length > 0 ? "Nothing by that name here." : tab == "login" ? "No logins on offer. Browser passwords in Chrome, Edge, Brave and Opera are locked to the old PC: turn on sync for those." : "Nothing here.";
+            list.Empty = q.Length > 0 ? "Nothing by that name here." : tab == "login" ? "No logins on offer. The old PC can switch logins off, or none were found." : tab == "settings" ? "No app data folders found." : "Nothing here.";
             list.Show(all.Where(r => r.It.Kind == tab && (q.Length == 0 || (r.It.Name + " " + r.It.Publisher).IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0)).ToList());
             Count();
         }
 
         void Count()
         {
-            var title = new Dictionary<string, string> { { "app", "Apps" }, { "settings", "Settings" }, { "login", "Logins" }, { "cache", "Caches" }, { "manual", "By hand" } };
+            var title = new Dictionary<string, string> { { "app", "Apps" }, { "settings", "App data" }, { "login", "Logins" }, { "manual", "By hand" } };
             foreach (var t in tabs)
             {
                 int n = all.Count(r => r.It.Kind == t.Key), c = all.Count(r => r.It.Kind == t.Key && r.Checked);
@@ -531,7 +532,7 @@ namespace JumpShip
         // ------------------------------------------------ boarding
         void Board()
         {
-            var order = new[] { "app", "settings", "login", "cache" };
+            var order = new[] { "app", "settings", "login" };
             var todo = all.Where(r => r.Checked).OrderBy(r => Array.IndexOf(order, r.It.Kind)).ToList(); bool apps = todo.Any(r => r.It.Kind == "app");
             if (apps && MessageBox.Show(this, "JumpShip installs the ticked apps with Windows Package Manager and accepts each app's licence terms for you.\n\nWindows asks for admin once. Files that settings replace are backed up first.\n\nGo ahead?",
                 "JumpShip", MessageBoxButtons.OKCancel) != DialogResult.OK) return;

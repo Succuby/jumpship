@@ -36,6 +36,7 @@ namespace JumpShip
         public bool Single { get; set; }       // one file instead of a folder
         public long Size { get; set; }
         public string ForApp { get; set; }     // Id of the app these settings belong to
+        public bool Chromium { get; set; }      // a Chrome-family profile: its cookie/password key is re-wrapped for the new PC
         public string Note { get; set; }
     }
 
@@ -365,25 +366,20 @@ namespace JumpShip
     // ---------------------------------------------------------------- reading folders
     static class Files
     {
-        static readonly HashSet<string> CacheDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            { "Cache", "Caches", "Code Cache", "CachedData", "CachedExtensionVSIXs", "Cache_Data", "npm-cache", "http-cache", "component_crx_cache" };
-        // Built for one graphics card, or rubbish: never offered.
-        static readonly HashSet<string> JunkDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            { "GPUCache", "ShaderCache", "GrShaderCache", "GraphiteDawnCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache", "DXCache", "GLCache",
-              "D3DSCache", "Crashpad", "Crash Reports", "CrashDumps", "logs", "log", "temp", "tmp" };
-        // Chromium locks these to the old PC's Windows account, so a copy is dead weight and can break sign-in.
-        static readonly HashSet<string> LockedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            { "Local State", "Cookies", "Cookies-journal", "Login Data", "Login Data-journal", "Login Data For Account", "Login Data For Account-journal",
-              "Web Data", "Web Data-journal", "lockfile", "LOCK", "parent.lock", "SingletonLock" };
-        static readonly HashSet<string> Programs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".exe", ".dll", ".msi", ".sys", ".msix", ".tmp" };
+        // The only things left behind: built for the old graphics card (and glitchy on another), or pure rubbish.
+        // Everything else travels, caches included, so the new PC is a true copy and nothing needs setting up again.
+        static readonly HashSet<string> SkipDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "GPUCache", "ShaderCache", "GrShaderCache", "GraphiteDawnCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache", "DXCache", "GLCache", "D3DSCache",
+              "Crashpad", "Crash Reports", "CrashDumps", "Crashes", "Temp", "tmp", "logs", "log" };
+        // Lock files pin a database to the running app; copying one can corrupt the copy or block the app on the new PC.
+        static readonly HashSet<string> SkipFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "LOCK", "lockfile", "parent.lock", "SingletonLock", "SingletonCookie", "SingletonSocket" };
+        static readonly HashSet<string> Programs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".exe", ".dll", ".msi", ".sys", ".msix", ".crdownload" };
 
         /// <summary>Calls back with every file to copy (the file, and its path relative to the folder).</summary>
-        public static void Walk(string dir, bool cache, Action<FileInfo, string> found)
-        {
-            Walk(new DirectoryInfo(dir), "", cache, cache && CacheDirs.Contains(Path.GetFileName(dir)), found);
-        }
+        public static void Walk(string dir, Action<FileInfo, string> found) { Walk(new DirectoryInfo(dir), "", found); }
 
-        static void Walk(DirectoryInfo d, string rel, bool cache, bool inCache, Action<FileInfo, string> found)
+        static void Walk(DirectoryInfo d, string rel, Action<FileInfo, string> found)
         {
             FileSystemInfo[] all;
             try { all = d.GetFileSystemInfos(); } catch { return; }
@@ -392,20 +388,14 @@ namespace JumpShip
                 if ((e.Attributes & FileAttributes.ReparsePoint) != 0) continue;    // links and cloud placeholders
                 string r = rel.Length == 0 ? e.Name : rel + "\\" + e.Name;
                 var sub = e as DirectoryInfo;
-                if (sub != null)
-                {
-                    if (JunkDirs.Contains(e.Name)) continue;
-                    bool isCache = CacheDirs.Contains(e.Name);
-                    if (isCache && !cache) continue;
-                    Walk(sub, r, cache, inCache || isCache, found);
-                }
-                else if (cache == inCache && !LockedFiles.Contains(e.Name) && !Programs.Contains(e.Extension)) found((FileInfo)e, r);
+                if (sub != null) { if (!SkipDirs.Contains(e.Name)) Walk(sub, r, found); }
+                else if (!SkipFiles.Contains(e.Name) && !e.Name.EndsWith(".lock", StringComparison.OrdinalIgnoreCase) && !Programs.Contains(e.Extension)) found((FileInfo)e, r);
             }
         }
 
-        public static long Measure(string dir, bool cache)
+        public static long Measure(string dir)
         {
-            long n = 0; Walk(dir, cache, (f, r) => { try { n += f.Length; } catch { } }); return n;
+            long n = 0; Walk(dir, (f, r) => { try { n += f.Length; } catch { } }); return n;
         }
 
         public static bool HasProgram(string dir)
@@ -417,6 +407,60 @@ namespace JumpShip
             }
             catch { }
             return false;
+        }
+    }
+
+    // ---------------------------------------------------------------- browser logins survive the move
+    /// <summary>
+    /// Chrome, Edge, Brave, Vivaldi and Opera lock each profile's cookies and saved passwords with a key that Windows
+    /// seals to the old PC's account (DPAPI). Copying the files alone would leave them unreadable, so JumpShip unwraps
+    /// that key on the old PC and re-wraps it with the new PC's own DPAPI. The cookies and passwords then open as if
+    /// they had always lived there, and the user stays signed in.
+    /// </summary>
+    static class Chromium
+    {
+        static readonly byte[] Tag = Encoding.ASCII.GetBytes("DPAPI");
+        static readonly Regex Rx = new Regex("\"encrypted_key\"\\s*:\\s*\"([^\"]+)\"");
+
+        /// <summary>On the old PC: every profile key inside a folder, as rel-path -> base64 of the raw key.</summary>
+        public static Dictionary<string, string> Keys(string folder)
+        {
+            var map = new Dictionary<string, string>();
+            string root; try { root = Path.GetFullPath(folder).TrimEnd('\\'); } catch { return map; }
+            string[] files;
+            try { files = Directory.GetFiles(folder, "Local State", SearchOption.AllDirectories); } catch { return map; }
+            foreach (var f in files)
+                try
+                {
+                    var key = Unwrap(f); if (key == null) continue;
+                    map[Path.GetFullPath(f).Substring(root.Length + 1)] = Convert.ToBase64String(key);
+                }
+                catch { }
+            return map;
+        }
+
+        static byte[] Unwrap(string localState)
+        {
+            string raw; try { raw = File.ReadAllText(localState); } catch { return null; }
+            var m = Rx.Match(raw); if (!m.Success) return null;
+            byte[] blob; try { blob = Convert.FromBase64String(m.Groups[1].Value); } catch { return null; }
+            if (blob.Length <= Tag.Length) return null;
+            for (int i = 0; i < Tag.Length; i++) if (blob[i] != Tag[i]) return null;
+            var dp = new byte[blob.Length - Tag.Length]; Buffer.BlockCopy(blob, Tag.Length, dp, 0, dp.Length);
+            try { return ProtectedData.Unprotect(dp, null, DataProtectionScope.CurrentUser); } catch { return null; }
+        }
+
+        /// <summary>On the new PC: re-wrap the key with this account's DPAPI so the copied cookies and passwords open here.</summary>
+        public static bool ReKey(string localState, byte[] key)
+        {
+            string raw; try { raw = File.ReadAllText(localState); } catch { return false; }
+            if (!Rx.IsMatch(raw)) return false;
+            byte[] wrapped;
+            try { wrapped = ProtectedData.Protect(key, null, DataProtectionScope.CurrentUser); } catch { return false; }
+            var full = new byte[Tag.Length + wrapped.Length];
+            Buffer.BlockCopy(Tag, 0, full, 0, Tag.Length); Buffer.BlockCopy(wrapped, 0, full, Tag.Length, wrapped.Length);
+            string b64 = Convert.ToBase64String(full);
+            try { File.WriteAllText(localState, Rx.Replace(raw, m => "\"encrypted_key\":\"" + b64 + "\"", 1)); return true; } catch { return false; }
         }
     }
 
@@ -438,6 +482,8 @@ namespace JumpShip
             say("Calling the roll: apps that can be installed for you");
             var apps = new List<Item>();
             if (Winget.Available()) apps = Winget.Installed(); else m.NoWinget = true;
+            var browsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                { "Google", "Microsoft", "BraveSoftware", "Vivaldi", "Opera Software", "Mozilla", "Thunderbird" };
 
             say("Calling the roll: everything else");
             foreach (var r in Registered())
@@ -459,18 +505,25 @@ namespace JumpShip
                     string name = Path.GetFileName(dir);
                     if (name.StartsWith(".") || (root == "R" ? SkipRoaming : SkipLocal).Contains(name)) continue;
                     try { if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) continue; } catch { continue; }
+                    if (browsers.Contains(name)) continue;    // browsers are offered whole, as logins, further down
                     var app = Owner(name, apps);
                     if (root == "L" && (app == null || Files.HasProgram(dir))) continue;   // local folders often hold the program itself
                     say("Opening the sea chests: " + name);
                     string label = app != null && Util.Norm(app.Name) != Util.Norm(name) ? app.Name + " (" + name + ")" : name;
                     Add(m, "settings", root, name, label, app, false, null);
-                    Add(m, "cache", root, name, label, app, false, null);
                 }
             }
 
             say("Looking for browsers and keys");
-            Add(m, "login", "R", @"Mozilla\Firefox", "Firefox profile", Owner("Firefox", apps), false, "Bookmarks, saved passwords, signed-in sites. Close Firefox on both PCs first");
-            Add(m, "login", "R", "Thunderbird", "Thunderbird mail profile", Owner("Thunderbird", apps), false, "Accounts, passwords and mail. Close Thunderbird on both PCs first");
+            // Whole browser profiles: cookies, sessions, saved passwords, extensions, bookmarks, history. Re-keyed on arrival.
+            Browser(m, "L", @"Google\Chrome\User Data", "Chrome", Owner("Chrome", apps));
+            Browser(m, "L", @"Microsoft\Edge\User Data", "Edge", Owner("Edge", apps));
+            Browser(m, "L", @"BraveSoftware\Brave-Browser\User Data", "Brave", Owner("Brave", apps));
+            Browser(m, "L", @"Vivaldi\User Data", "Vivaldi", Owner("Vivaldi", apps));
+            Browser(m, "R", @"Opera Software\Opera Stable", "Opera", Owner("Opera", apps));
+            Browser(m, "R", @"Opera Software\Opera GX Stable", "Opera GX", Owner("Opera", apps));
+            Add(m, "login", "R", @"Mozilla\Firefox", "Firefox (bookmarks, passwords, signed-in sites)", Owner("Firefox", apps), false, "Close Firefox on both PCs first");
+            Add(m, "login", "R", "Thunderbird", "Thunderbird (accounts, passwords, mail)", Owner("Thunderbird", apps), false, "Close Thunderbird on both PCs first");
             Add(m, "login", "U", ".ssh", "SSH keys", null, false, "Private keys. Only for a PC you own");
             Add(m, "login", "U", ".aws", "AWS command line logins", null, false, null);
             Add(m, "login", "U", ".kube", "Kubernetes logins", null, false, null);
@@ -478,22 +531,6 @@ namespace JumpShip
             Add(m, "settings", "U", ".gitconfig", "Git settings", Owner("Git", apps), true, null);
             Add(m, "settings", "D", "My Games", "Game saves and settings (My Games)", null, false, null);
             Add(m, "settings", "U", "Saved Games", "Game saves (Saved Games)", null, false, null);
-            foreach (var b in new[] { new[] { @"Google\Chrome\User Data", "Chrome" }, new[] { @"Microsoft\Edge\User Data", "Edge" },
-                new[] { @"BraveSoftware\Brave-Browser\User Data", "Brave" }, new[] { @"Vivaldi\User Data", "Vivaldi" } })
-            {
-                string[] profiles;
-                try { profiles = Directory.GetDirectories(Path.Combine(Util.RootPath("L"), b[0])).Select(Path.GetFileName).Where(p => p == "Default" || p.StartsWith("Profile ")).ToArray(); }
-                catch { continue; }
-                foreach (var prof in profiles)
-                    Add(m, "settings", "L", b[0] + "\\" + prof + "\\Bookmarks", b[1] + " bookmarks" + (prof == "Default" ? "" : " (" + prof + ")"), Owner(b[1], apps), true,
-                        "Passwords stay locked to the old PC. Turn on " + b[1] + " sync for those");
-            }
-            Add(m, "settings", "R", @"Opera Software\Opera Stable\Default\Bookmarks", "Opera bookmarks", Owner("Opera", apps), true, "Passwords stay locked to the old PC. Turn on Opera sync for those");
-
-            say("Weighing the caches");
-            Add(m, "cache", "L", "npm-cache", "npm downloads", null, false, null);
-            Add(m, "cache", "L", "pip", "Python pip downloads", null, false, null);
-            m.Items.RemoveAll(i => i.Kind == "cache" && i.Size < 5 << 20);
             return m;
         }
 
@@ -518,12 +555,20 @@ namespace JumpShip
             {
                 string p = Path.Combine(Util.RootPath(root), rel); long size;
                 if (single) { if (!File.Exists(p)) return; size = new FileInfo(p).Length; }
-                else { if (!Directory.Exists(p)) return; size = Files.Measure(p, kind == "cache"); }
+                else { if (!Directory.Exists(p)) return; size = Files.Measure(p); }
                 if (size == 0) return;
                 m.Items.Add(new Item { Id = kind + "|" + root + "|" + rel, Kind = kind, Root = root, Rel = rel, Name = name, Single = single, Size = size,
                     ForApp = app == null ? null : app.Id, Publisher = app == null ? null : app.Publisher, Note = note });
             }
             catch { }
+        }
+
+        /// <summary>A whole browser profile, offered as a login and flagged so its cookie/password key is re-wrapped on the new PC.</summary>
+        static void Browser(Manifest m, string root, string rel, string name, Item app)
+        {
+            int before = m.Items.Count;
+            Add(m, "login", root, rel, name + " (logins, passwords, cookies, history)", app, false, "Close " + name + " on both PCs first");
+            if (m.Items.Count > before) m.Items[m.Items.Count - 1].Chromium = true;
         }
 
         /// <summary>Programs in Windows' own uninstall list, for the ones winget can't install.</summary>
@@ -812,7 +857,12 @@ namespace JumpShip
             else
             {
                 string p = Path.Combine(Util.RootPath(it.Root), it.Rel);
-                if (it.Single) one(new FileInfo(p), Path.GetFileName(p)); else Files.Walk(p, it.Kind == "cache", one);
+                if (it.Single) one(new FileInfo(p), Path.GetFileName(p));
+                else
+                {
+                    Files.Walk(p, one);
+                    if (it.Chromium) try { var keys = Chromium.Keys(p); if (keys.Count > 0) ch.Send('K', keys); } catch { }
+                }
             }
             ch.Send('E', skipped);
         }
@@ -904,7 +954,7 @@ namespace JumpShip
             if (it.Root == "U") ok = Regex.IsMatch(rel, @"^(\.ssh|\.aws|\.kube|\.npmrc|\.gitconfig|Saved Games)\z");
             else if (it.Root == "D") ok = rel == "My Games";
             else ok = !Regex.IsMatch(rel, @"^(Microsoft|Programs|Packages|JumpShip)(\\|\z)", RegexOptions.IgnoreCase)
-                || (it.Root == "L" && it.Single && Regex.IsMatch(rel, @"^Microsoft\\Edge\\User Data\\[^\\]+\\Bookmarks\z"));
+                || (it.Root == "L" && Regex.IsMatch(rel, @"^Microsoft\\Edge\\User Data(\\|\z)", RegexOptions.IgnoreCase));
             if (!ok) throw new InvalidDataException("This folder is off limits");
             return dest;
         }
@@ -922,6 +972,7 @@ namespace JumpShip
                 {
                     ch.Send('Q', new Request { Op = "get", Id = it.Id, Pc = Environment.MachineName });
                     FileStream s = null; string part = null, final = null; FileHead head = null; long left = 0;
+                    Dictionary<string, string> keys = null;
                     Action drop = () => { if (s != null) { s.Dispose(); s = null; } if (part != null) { try { File.Delete(part); } catch { } part = null; } };
                     Action finish = () =>
                     {
@@ -965,11 +1016,17 @@ namespace JumpShip
                                 if (left <= 0) finish();
                             }
                             else if (t == 'A') drop();
+                            else if (t == 'K') keys = Util.Parse<Dictionary<string, string>>(Util.Str(d));
                             else if (t == 'E') { skipped += Util.Parse<int>(Util.Str(d)); break; }
                             else throw new IOException(Util.Str(d).Trim('"'));
                         }
                     }
                     finally { try { drop(); } catch { } }
+                    // Re-wrap each browser profile's key with this PC's DPAPI, so the copied cookies and passwords open here.
+                    if (keys != null && !wifi)
+                        foreach (var kv in keys)
+                            try { string ls = Util.SafeJoin(home, kv.Key); if (File.Exists(ls) && !Chromium.ReKey(ls, Convert.FromBase64String(kv.Value))) skipped++; }
+                            catch { skipped++; }
                 }
                 if (wifi && Directory.Exists(Util.WifiDir))
                     foreach (var x in Directory.GetFiles(Util.WifiDir, "*.xml"))
